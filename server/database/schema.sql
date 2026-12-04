@@ -93,8 +93,12 @@ CREATE TABLE IF NOT EXISTS dietary_preferences (
   calcium_target_mg    SMALLINT UNSIGNED NOT NULL DEFAULT 1000,
   has_kid              TINYINT(1) NOT NULL DEFAULT 0,
   kid_age              TINYINT UNSIGNED NULL,
-  -- Optional meal slots (opt-in) and roti/rice accompaniment with lunch & dinner.
+  -- Which meal slots the plan has (at least one; all off = the default three) and
+  -- the roti/rice accompaniment with lunch & dinner (brunch too when lunch is off).
+  include_breakfast      TINYINT(1) NOT NULL DEFAULT 1,
   include_brunch         TINYINT(1) NOT NULL DEFAULT 0,
+  include_lunch          TINYINT(1) NOT NULL DEFAULT 1,
+  include_dinner         TINYINT(1) NOT NULL DEFAULT 1,
   include_evening_snack  TINYINT(1) NOT NULL DEFAULT 0,
   include_accompaniment  TINYINT(1) NOT NULL DEFAULT 1,
   -- How many lunches per week should be a dal/legume dish (0-7).
@@ -103,6 +107,9 @@ CREATE TABLE IF NOT EXISTS dietary_preferences (
   -- weighting, low-carb/weight-loss/high-protein bonuses, carb-budget penalty) in both
   -- plan generation and shuffle -- diet/onion/garlic rules and variety are unaffected.
   nutrition_gate_enabled TINYINT(1) NOT NULL DEFAULT 1,
+  -- Slots picked only from low-carb, high-protein dishes, with no roti/rice side,
+  -- e.g. ["dinner"]. NULL = none.
+  low_carb_meals         JSON NULL,
   -- Per-weekday rules: { "monday": {"diet":"egg","egg":1,"onion":1,"garlic":1}, ... }
   day_rules            JSON NOT NULL,
   created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,

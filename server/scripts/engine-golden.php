@@ -122,10 +122,19 @@ foreach ($picked as $r) {
 
 $base = [
   'daily_calorie_target' => 1500, 'protein_floor_g' => 80, 'carb_ceiling_g' => 120,
-  'calcium_target_mg' => 1000, 'has_kid' => 0, 'kid_age' => null, 'include_brunch' => 0,
+  'calcium_target_mg' => 1000, 'has_kid' => 0, 'kid_age' => null, 'include_breakfast' => 1,
+  'include_brunch' => 0, 'include_lunch' => 1, 'include_dinner' => 1,
   'include_evening_snack' => 0, 'include_accompaniment' => 1, 'dal_per_week' => 3,
-  'nutrition_gate_enabled' => 1, 'day_rules' => defaultDayRules(),
+  'nutrition_gate_enabled' => 1, 'low_carb_meals' => [], 'day_rules' => defaultDayRules(),
 ];
+$only = function (array $slots) {
+  $out = [];
+  foreach (['breakfast' => 'include_breakfast', 'brunch' => 'include_brunch', 'lunch' => 'include_lunch',
+    'dinner' => 'include_dinner', 'snack' => 'include_evening_snack'] as $slot => $key) {
+    $out[$key] = in_array($slot, $slots, true) ? 1 : 0;
+  }
+  return $out;
+};
 $allDays = function (bool $meat, bool $egg, int $onion = 1, int $garlic = 1): array {
   $out = [];
   foreach (WEEKDAY_KEYS as $d) $out[$d] = dayRule($meat, $egg, $onion, $garlic);
@@ -164,6 +173,24 @@ $cases = [
     'wednesday' => ['diet' => 'egg'], 'thursday' => ['diet' => 'nonveg'], 'friday' => ['diet' => 'egg', 'egg' => 0],
     'saturday' => ['diet' => 'nonveg', 'egg' => '0', 'onion' => 0], 'sunday' => ['diet' => 'veg'],
   ]]), []],
+  // Meal choice: brunch takes lunch's side and dal target; a low-carb dinner has no side.
+  ['brunch-lowcarb-dinner', array_merge($base, $only(['brunch', 'dinner']), ['low_carb_meals' => ['dinner']]), []],
+  // Every meal low-carb on the strictest days, so the low-carb tiers have to relax.
+  ['all-lowcarb-jain-kid', array_merge($base, $only(['breakfast', 'brunch', 'lunch', 'dinner', 'snack']), [
+    'low_carb_meals' => ['snack', 'dinner', 'lunch', 'brunch', 'breakfast'], 'day_rules' => $allDays(false, false, 0, 0),
+    'has_kid' => 1]), []],
+  ['dinner-only-gate-off', array_merge($base, $only(['dinner']), ['nutrition_gate_enabled' => 0]), []],
+  // Every meal off falls back to the default three; unknown low-carb slots are ignored.
+  ['all-meals-off-lowcarb-breakfast', array_merge($base, $only([]), ['low_carb_meals' => ['breakfast', 'bogus']]), []],
+  ['lowcarb-lunch-nonveg-recent', array_merge($base, ['low_carb_meals' => ['lunch'], 'day_rules' => $allDays(true, true)]),
+    $someRecentPenalty],
+  // Personal weight-loss targets: each meal gets its share of the day's carbs and calories,
+  // and a roti/rice side only if one still fits.
+  ['lose-fast-1200-60-snack', array_merge($base, ['daily_calorie_target' => 1200, 'carb_ceiling_g' => 60,
+    'include_evening_snack' => 1, 'has_kid' => 1]), []],
+  ['lose-fast-brunch-lowcarb-dinner', array_merge($base, $only(['brunch', 'dinner']), ['daily_calorie_target' => 1500,
+    'carb_ceiling_g' => 75, 'low_carb_meals' => ['dinner']]), $someRecentPenalty],
+  ['no-calorie-target', array_merge($base, ['daily_calorie_target' => 0, 'carb_ceiling_g' => 90]), []],
 ];
 
 $slug = fn(?array $r) => $r ? $r['slug'] : null;

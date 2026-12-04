@@ -125,6 +125,13 @@ function generateAiPlan(int $userId, string $weekStart): array
   // Rule-based plan is both the fallback source and the safety net for bad output.
   $ruleRows = $engine->buildRulePlanRows($userId);
 
+  // The slots the AI fills: the user's meals. Brunch may use breakfast or lunch dishes too
+  // (the catalogue tags few as brunch); a low-carb meal takes only low-carb, high-protein ones.
+  $slots = $engine->enabledSlots($prefs);
+  $lowCarb = array_values(array_intersect($slots, $prefs['low_carb_meals'] ?? []));
+  $slotText = implode(', ', $slots);
+  $slotJson = implode(',', array_map(fn($s) => "\"$s\":id", $slots));
+
   $ai = new AIClient();
   $aiOut = null;
   if ($ai->isConfigured()) {
@@ -136,10 +143,12 @@ function generateAiPlan(int $userId, string $weekStart): array
       . "Meat/fish (food_type=nonveg) is allowed only on days whose diet is 'nonveg'. "
       . "Egg is a separate rule: when egg=0 do not pick egg=1 or food_type=egg, even on a 'nonveg' day. "
       . "When onion=0 do not pick onion=1; when garlic=0 do not pick garlic=1. "
-      . "Pick breakfast, lunch and dinner for every weekday from recipes whose meal_type matches the slot. "
+      . "Pick exactly these meals for every weekday: $slotText. Use recipes whose meal_type matches the meal"
+      . (in_array('brunch', $slots, true) ? " (for brunch, meal_type brunch, breakfast or lunch). " : ". ")
+      . ($lowCarb ? "For " . implode(' and ', $lowCarb) . " pick only recipes with low_carb=1 and high_protein=1. " : "")
       . "Avoid repeating the same recipe id across the week. "
       . ($hasKid ? "Also pick one kid-friendly (kid=1) recipe id per day as 'kid'. " : "")
-      . "Respond ONLY with JSON of the form: {\"monday\":{\"breakfast\":id,\"lunch\":id,\"dinner\":id"
+      . "Respond ONLY with JSON of the form: {\"monday\":{" . $slotJson
       . ($hasKid ? ",\"kid\":id" : "") . "}, ... , \"sunday\":{...}}.";
 
     $user = "Per-day rules (1=allowed, 0=excluded): " . json_encode($prefs['day_rules'])
@@ -165,13 +174,11 @@ function generateAiPlan(int $userId, string $weekStart): array
     $aiDay = is_array($aiOut[weekdayKey($dow)] ?? null) ? $aiOut[weekdayKey($dow)] : [];
     $resolved[$dow] = ['meals' => [], 'kid' => []];
 
-    // AI fills breakfast/lunch/dinner; any other enabled slot (brunch/snack)
-    // backfills from the rule plan below.
-    foreach ($engine->enabledSlots($prefs) as $slot) {
+    // Each meal takes the AI's pick if it fits the slot, the day's rules and a low-carb
+    // choice (slotAccepts); otherwise it backfills from the rule plan.
+    foreach ($slots as $slot) {
       $id = isset($aiDay[$slot]) ? (int)$aiDay[$slot] : 0;
-      $row = $id ? $engine->getRecipeRow($id) : null;
-      $valid = $row && $row['meal_type'] === $slot && $engine->recipeSatisfiesRules($id, $rules);
-      if ($valid) {
+      if ($id && $engine->slotAccepts($id, $slot, $dow, $prefs)) {
         $resolved[$dow]['meals'][$slot] = $id;
       } elseif (!empty($ruleRows[$dow]['meals'][$slot])) {
         $resolved[$dow]['meals'][$slot] = $ruleRows[$dow]['meals'][$slot]['id'];

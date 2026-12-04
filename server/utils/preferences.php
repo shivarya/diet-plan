@@ -15,6 +15,8 @@
 
 const WEEKDAY_KEYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
 const DIET_LEVELS = ['veg', 'egg', 'nonveg'];
+/** Meal slots in render/selection order (PlanEngine::SLOT_ORDER). */
+const MEAL_SLOTS = ['breakfast', 'brunch', 'lunch', 'dinner', 'snack'];
 
 /** Map day_of_week index (0=Mon .. 6=Sun) to its weekday key. */
 function weekdayKey(int $dow): string
@@ -94,6 +96,22 @@ function normalizeDayRules($input): array
 }
 
 /**
+ * Coerce input into the list of low-carb meal slots: known slot keys only, each
+ * once, in MEAL_SLOTS order. Accepts an array or its JSON string (the DB column).
+ */
+function normalizeLowCarbMeals($input): array
+{
+  if (is_string($input)) {
+    $input = json_decode($input, true);
+  }
+  if (!is_array($input)) {
+    return [];
+  }
+  $wanted = array_map(fn($s) => strtolower((string)$s), array_values($input));
+  return array_values(array_filter(MEAL_SLOTS, fn($slot) => in_array($slot, $wanted, true)));
+}
+
+/**
  * Load a user's preferences, creating a default row if none exists.
  * Returns a normalized associative array with decoded day_rules.
  */
@@ -111,9 +129,11 @@ function loadOrCreatePreferences($db, int $userId): array
   }
 
   $row['day_rules'] = normalizeDayRules(json_decode($row['day_rules'] ?? 'null', true));
+  $row['low_carb_meals'] = normalizeLowCarbMeals($row['low_carb_meals'] ?? null);
   // Cast numeric columns for clean JSON output.
   foreach (['daily_calorie_target', 'protein_floor_g', 'carb_ceiling_g', 'calcium_target_mg', 'has_kid', 'kid_age',
-    'include_brunch', 'include_evening_snack', 'include_accompaniment', 'dal_per_week', 'nutrition_gate_enabled'] as $k) {
+    'include_breakfast', 'include_brunch', 'include_lunch', 'include_dinner', 'include_evening_snack',
+    'include_accompaniment', 'dal_per_week', 'nutrition_gate_enabled'] as $k) {
     if (isset($row[$k]) && $row[$k] !== null) {
       $row[$k] = (int)$row[$k];
     }

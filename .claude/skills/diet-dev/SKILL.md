@@ -16,7 +16,7 @@ emulator alias). The legacy React Native app (`mobile/`) is kept only until the 
    & "D:\xampp\mysql\bin\mysql.exe" -u root -e "CREATE DATABASE IF NOT EXISTS diet_plan CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
    cmd /c '"D:\xampp\mysql\bin\mysql.exe" -u root diet_plan < "c:\Users\Ash\Documents\Projects\apps\diet-plan\server\database\schema.sql"'
    ```
-   An existing local DB needs the newer `database/migrations/NNN_*.sql` applied instead (e.g. `006`, `007`).
+   An existing local DB needs the newer `database/migrations/NNN_*.sql` applied instead (e.g. `007`, `008`).
 4. **Seed recipes** (idempotent): `cd "c:\Users\Ash\Documents\Projects\apps\diet-plan\server" ; php scripts/seed.php` (or use the `diet-seed` skill).
 5. **Android**: `android/local.properties` (`sdk.dir=D\:/Android_SDK`) and `android/debug.keystore` (copy of
    `mobile/android/app/debug.keystore` — its SHA-1 is registered for Google Sign-In). Both are gitignored.

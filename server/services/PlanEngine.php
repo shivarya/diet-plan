@@ -26,9 +26,15 @@ class PlanEngine
   /** When false, scoreRecipe() skips all nutrient-based bonuses/penalties (user opt-out). */
   private bool $nutritionGateEnabled = true;
   /** Slot render/selection order; which slots are active depends on preferences. */
-  private const SLOT_ORDER = ['breakfast', 'brunch', 'lunch', 'dinner', 'snack'];
-  /** Slots that get a bread/rice side when accompaniments are enabled. */
-  private const ACCOMPANIED_SLOTS = ['lunch', 'dinner'];
+  private const SLOT_ORDER = MEAL_SLOTS;
+  /** The plan when every meal is switched off (an empty week is never what the user meant). */
+  private const DEFAULT_SLOTS = ['breakfast', 'lunch', 'dinner'];
+  /**
+   * Recipe meal types a slot picks from. Brunch is a late breakfast or an early lunch, and
+   * the catalogue tags only a handful of dishes as brunch, so it draws on both.
+   */
+  private const SLOT_SOURCES = ['breakfast' => ['breakfast'], 'brunch' => ['brunch', 'breakfast', 'lunch'],
+    'lunch' => ['lunch'], 'dinner' => ['dinner'], 'snack' => ['snack']];
   /** Name/ingredient keywords that mark a dish as a dal/legume ("dal on the plate"). */
   private const DAL_KEYWORDS = ['dal', 'daal', 'dhal', 'sambar', 'kadhi', 'khichdi',
     'rajma', 'chana', 'chole', 'chickpea', 'lentil', 'masoor', 'moong', 'toor', 'urad'];
@@ -57,6 +63,18 @@ class PlanEngine
     'cheese', 'corn', 'quinoa', 'chaap'];
   /** recipe id => its name words, filled as shuffles need them. */
   private array $nameWords = [];
+  /**
+   * Each meal's share of the day's carb and calorie targets, among the meals still to
+   * plan that day (mealBudget). A low-carb meal needs little of the carb budget, so it
+   * counts LOW_CARB_WEIGHT there and the other meals get the rest.
+   */
+  private const SLOT_WEIGHT = ['breakfast' => 3, 'brunch' => 4, 'lunch' => 4, 'dinner' => 3, 'snack' => 1];
+  private const LOW_CARB_WEIGHT = 1;
+  /** Score lost per gram of carbs / kcal over the meal's budget. */
+  private const CARB_PENALTY = 1.0;
+  private const CALORIE_PENALTY = 0.12;
+  /** "slot:rules json" => the best low-carb tier that slot has under those rules (lowCarbTier). */
+  private array $tierCache = [];
 
   /** Score jitter source; defaults to mt_rand(0..500)/100. Injectable for golden tests. */
   private $jitter;
@@ -93,8 +111,10 @@ class PlanEngine
         $this->accompanimentPool[] = $r;
         continue;
       }
-      if (isset($this->byMealType[$r['meal_type']])) {
-        $this->byMealType[$r['meal_type']][] = $r;
+      foreach (self::SLOT_SOURCES as $slot => $types) {
+        if (in_array($r['meal_type'], $types, true)) {
+          $this->byMealType[$slot][] = $r;
+        }
       }
       if ($r['is_kid_friendly'] === 1) {
         $this->kidPool[] = $r;
@@ -143,18 +163,147 @@ class PlanEngine
     }
   }
 
-  /** The active meal slots for a user, in render order, based on their toggles. */
+  /** The active meal slots for a user, in render order, based on their toggles (all off = the default three). */
   public function enabledSlots(array $prefs): array
   {
     $on = [
-      'brunch' => (int)($prefs['include_brunch'] ?? 0) === 1,
-      'snack'  => (int)($prefs['include_evening_snack'] ?? 0) === 1,
+      'breakfast' => (int)($prefs['include_breakfast'] ?? 1) === 1,
+      'brunch'    => (int)($prefs['include_brunch'] ?? 0) === 1,
+      'lunch'     => (int)($prefs['include_lunch'] ?? 1) === 1,
+      'dinner'    => (int)($prefs['include_dinner'] ?? 1) === 1,
+      'snack'     => (int)($prefs['include_evening_snack'] ?? 0) === 1,
     ];
-    return array_values(array_filter(self::SLOT_ORDER, function ($slot) use ($on) {
-      if ($slot === 'brunch') return $on['brunch'];
-      if ($slot === 'snack')  return $on['snack'];
-      return true; // breakfast / lunch / dinner are always on
-    }));
+    $slots = array_values(array_filter(self::SLOT_ORDER, fn($slot) => $on[$slot]));
+    return $slots ?: self::DEFAULT_SLOTS;
+  }
+
+  /** Is this slot one the user wants low-carb and high-protein? */
+  private function isLowCarbSlot(string $slot, array $prefs): bool
+  {
+    return in_array($slot, normalizeLowCarbMeals($prefs['low_carb_meals'] ?? []), true);
+  }
+
+  /**
+   * The slots that get a bread/rice side: lunch and dinner, with brunch standing in for
+   * lunch when lunch is off (it's then the midday meal). A low-carb meal never gets one.
+   */
+  public function accompaniedSlots(array $prefs): array
+  {
+    if ((int)($prefs['include_accompaniment'] ?? 1) !== 1) {
+      return [];
+    }
+    $slots = $this->enabledSlots($prefs);
+    $midday = in_array('lunch', $slots, true) ? 'lunch' : 'brunch';
+    return array_values(array_filter($slots, fn($slot) =>
+      ($slot === $midday || $slot === 'dinner') && !$this->isLowCarbSlot($slot, $prefs)));
+  }
+
+  /** [carbs g, kcal] for "no budget": scoring ignores it (kid add-ons). */
+  private const NO_BUDGET = [-1, -1];
+
+  /** The day's [carb limit g, calorie target kcal]; a target of 0 or less means none. */
+  private static function dayTargets(array $prefs): array
+  {
+    $carbs = (int)($prefs['carb_ceiling_g'] ?? 120);
+    $kcal = (int)($prefs['daily_calorie_target'] ?? 0);
+    return [$carbs > 0 ? $carbs : -1, $kcal > 0 ? $kcal : -1];
+  }
+
+  /**
+   * This meal's [carbs g, kcal]: its weighted share of what the day has left, among the
+   * meals still to plan ($slotsLeft, this one first). Splitting the day this way keeps the
+   * first meal from using the whole budget, and lets later meals use what earlier ones
+   * didn't. Never below 0, so a day that's already over still penalises every gram.
+   */
+  private function mealBudget(string $slot, array $slotsLeft, array $left, array $prefs): array
+  {
+    $carbWeight = fn($s) => $this->isLowCarbSlot($s, $prefs) ? self::LOW_CARB_WEIGHT : self::SLOT_WEIGHT[$s];
+    $kcalWeight = fn($s) => self::SLOT_WEIGHT[$s];
+    if (!in_array($slot, $slotsLeft, true)) {
+      $slotsLeft[] = $slot;
+    }
+    $share = fn($weight, $total) => $total < 0 ? -1
+      : (int)round(max(0.0, $total * ($weight($slot) / array_sum(array_map($weight, $slotsLeft)))));
+    return [$share($carbWeight, $left[0]), $share($kcalWeight, $left[1])];
+  }
+
+  /** $budget after $r is eaten: never below 0 (that would read as "no budget"), and "no budget" stays none. */
+  private static function spend(array $budget, array $r): array
+  {
+    return [
+      $budget[0] < 0 ? -1 : max(0, $budget[0] - (int)$r['carbs_g']),
+      $budget[1] < 0 ? -1 : max(0, $budget[1] - (int)$r['calories']),
+    ];
+  }
+
+  /** The slot the weekly dal target steers: lunch, or brunch when lunch is off; null if neither is on. */
+  public function dalSlot(array $prefs): ?string
+  {
+    $slots = $this->enabledSlots($prefs);
+    foreach (['lunch', 'brunch'] as $slot) {
+      if (in_array($slot, $slots, true)) {
+        return $slot;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * The mains a slot can pick from on a day: its meal types filtered by the day's rules,
+   * and for a low-carb slot only the best low-carb tier that has any dish (lowCarbTier).
+   */
+  private function slotPool(string $slot, array $rules, array $prefs): array
+  {
+    $pool = $this->filterByRules($this->byMealType[$slot] ?? [], $rules);
+    return $this->isLowCarbSlot($slot, $prefs) ? self::lowCarbTier($pool)[1] : $pool;
+  }
+
+  /**
+   * [tier, dishes] for a low-carb slot: tier 2 = low-carb and high-protein dishes, 1 =
+   * low-carb only, 0 = no low-carb dish fits (the whole pool). Relaxing like this keeps a
+   * strict day (no egg, onion or garlic) from running dry.
+   */
+  private static function lowCarbTier(array $pool): array
+  {
+    $strict = array_values(array_filter($pool, fn($r) => $r['is_low_carb'] === 1 && $r['is_high_protein'] === 1));
+    if ($strict) {
+      return [2, $strict];
+    }
+    $low = array_values(array_filter($pool, fn($r) => $r['is_low_carb'] === 1));
+    return $low ? [1, $low] : [0, $pool];
+  }
+
+  /** A recipe's own low-carb tier (see lowCarbTier). */
+  private static function recipeLowCarbTier(array $r): int
+  {
+    return $r['is_low_carb'] === 1 ? ($r['is_high_protein'] === 1 ? 2 : 1) : 0;
+  }
+
+  /**
+   * May this recipe be the main of $slot on day $dow? It must fit the day's rules, be one
+   * of the slot's meal types, and for a low-carb slot be in the best tier that day has.
+   * Checks AI picks, and stored plans after the settings change.
+   */
+  public function slotAccepts(int $recipeId, string $slot, int $dow, array $prefs): bool
+  {
+    $r = $this->recipeById[$recipeId] ?? null;
+    $rules = $prefs['day_rules'][weekdayKey($dow)];
+    if (!$r || !in_array($r['meal_type'], self::SLOT_SOURCES[$slot] ?? [], true)
+      || !$this->recipeSatisfiesRules($recipeId, $rules)) {
+      return false;
+    }
+    return !$this->isLowCarbSlot($slot, $prefs) || $this->meetsLowCarbTier($r, $slot, $dow, $prefs);
+  }
+
+  /** Is $r in the best low-carb tier that $slot has under day $dow's rules? */
+  private function meetsLowCarbTier(array $r, string $slot, int $dow, array $prefs): bool
+  {
+    $rules = $prefs['day_rules'][weekdayKey($dow)];
+    $key = $slot . ':' . json_encode($rules);
+    if (!isset($this->tierCache[$key])) {
+      $this->tierCache[$key] = self::lowCarbTier($this->filterByRules($this->byMealType[$slot] ?? [], $rules))[0];
+    }
+    return self::recipeLowCarbTier($r) >= $this->tierCache[$key];
   }
 
   /** Is this a dal/legume dish? Matched on name + ingredients (no manual tagging). */
@@ -200,7 +349,11 @@ class PlanEngine
     }));
   }
 
-  private function scoreRecipe(array $r, array $usedIds, int $carbRemaining, bool $allowUsed): float
+  /**
+   * $budget is [carbs g, kcal] this dish may use (a meal's share, or for a side what its
+   * main left), or -1 for no limit (kid add-ons).
+   */
+  private function scoreRecipe(array $r, array $usedIds, array $budget, bool $allowUsed): float
   {
     $score = 0.0;
     if ($this->nutritionGateEnabled) {
@@ -209,9 +362,13 @@ class PlanEngine
       if ($r['is_weight_loss'] === 1)  $score += 6;
       if ($r['is_high_protein'] === 1) $score += 3;
 
-      // Penalise overshooting the remaining daily carb budget.
-      if ($carbRemaining >= 0 && $r['carbs_g'] > $carbRemaining) {
-        $score -= 0.6 * ($r['carbs_g'] - $carbRemaining);
+      // Penalise overshooting the meal's share of the day's carb and calorie targets.
+      [$carbs, $kcal] = $budget;
+      if ($carbs >= 0 && $r['carbs_g'] > $carbs) {
+        $score -= self::CARB_PENALTY * ($r['carbs_g'] - $carbs);
+      }
+      if ($kcal >= 0 && $r['calories'] > $kcal) {
+        $score -= self::CALORIE_PENALTY * ($r['calories'] - $kcal);
       }
     }
 
@@ -235,13 +392,13 @@ class PlanEngine
    * current dish during a shuffle). Falls back to allowing already-used recipes
    * if the filtered pool is otherwise exhausted.
    */
-  private function selectBest(array $pool, array $usedIds, int $carbRemaining, array $excludeIds = []): ?array
+  private function selectBest(array $pool, array $usedIds, array $budget, array $excludeIds = []): ?array
   {
     $best = null;
     $bestScore = -INF;
     foreach ($pool as $r) {
       if (in_array($r['id'], $excludeIds, true)) continue;
-      $score = $this->scoreRecipe($r, $usedIds, $carbRemaining, false);
+      $score = $this->scoreRecipe($r, $usedIds, $budget, false);
       if ($score > $bestScore) {
         $bestScore = $score;
         $best = $r;
@@ -257,12 +414,12 @@ class PlanEngine
    * back), so repeated shuffles feel stuck. Shortlisting the top-K by score and
    * choosing one at random keeps the weight-loss bias while surfacing real variety.
    */
-  private function selectRandomTop(array $pool, array $usedIds, int $carbRemaining, array $excludeIds = [], int $k = 12): ?array
+  private function selectRandomTop(array $pool, array $usedIds, array $budget, array $excludeIds = [], int $k = 12): ?array
   {
     $scored = [];
     foreach ($pool as $r) {
       if (in_array($r['id'], $excludeIds, true)) continue;
-      $scored[] = ['r' => $r, 's' => $this->scoreRecipe($r, $usedIds, $carbRemaining, false)];
+      $scored[] = ['r' => $r, 's' => $this->scoreRecipe($r, $usedIds, $budget, false)];
     }
     if (empty($scored)) {
       return null;
@@ -274,23 +431,29 @@ class PlanEngine
 
   /**
    * Pick a bread/rice side for a meal, honouring the day's rules and week variety.
-   * Prefers rice when there is carb room left, otherwise a (lower-carb) roti/bread.
-   * Appends the chosen id to $usedIds so the week stays varied.
+   * $budget is what the meal has left after its main. Prefers rice when there is carb
+   * room left, otherwise a (lower-carb) roti/bread, and none when there's no room for
+   * one at all (a tight weight-loss carb target). Appends the chosen id to $usedIds so
+   * the week stays varied.
    */
-  private function selectAccompaniment(array $rules, array &$usedIds, int $carbRemaining): ?array
+  private function selectAccompaniment(array $rules, array &$usedIds, array $budget): ?array
   {
     $pool = $this->filterByRules($this->accompanimentPool, $rules);
+    if ($this->nutritionGateEnabled && $budget[0] >= 0) {
+      // Only a side that fits what the meal has left: on a tight carb target that can be none.
+      $pool = array_values(array_filter($pool, fn($r) => $r['carbs_g'] <= $budget[0]));
+    }
     if (empty($pool)) {
       return null;
     }
-    $wantRice = $carbRemaining >= 45; // enough budget for a rice portion
+    $wantRice = $budget[0] < 0 || $budget[0] >= 45; // enough budget for a rice portion
     $primary = array_values(array_filter(
       $pool,
       fn($r) => $r['dish_category'] === ($wantRice ? 'rice' : 'bread')
     ));
-    $pick = $this->selectBest(!empty($primary) ? $primary : $pool, $usedIds, $carbRemaining);
+    $pick = $this->selectBest(!empty($primary) ? $primary : $pool, $usedIds, $budget);
     if (!$pick) {
-      $pick = $this->selectBest($pool, $usedIds, $carbRemaining);
+      $pick = $this->selectBest($pool, $usedIds, $budget);
     }
     if ($pick) {
       $usedIds[] = $pick['id'];
@@ -332,10 +495,10 @@ class PlanEngine
   private function buildPlanData(array $prefs): array
   {
     $dayRules = $prefs['day_rules'];
-    $carbCeiling = (int)$prefs['carb_ceiling_g'];
     $hasKid = (int)$prefs['has_kid'] === 1;
-    $withSides = (int)($prefs['include_accompaniment'] ?? 1) === 1;
     $slots = $this->enabledSlots($prefs);
+    $sideSlots = $this->accompaniedSlots($prefs);
+    $dalSlot = $this->dalSlot($prefs);
     $this->nutritionGateEnabled = (int)($prefs['nutrition_gate_enabled'] ?? 1) === 1;
 
     $usedIds = [];        // week-level variety for adult meals
@@ -343,9 +506,9 @@ class PlanEngine
     $usedKidIds = [];     // week-level variety for kid add-ons
     $plan = [];           // [dow => ['meals' => [...], 'sides' => [...], 'kid' => recipe|null]]
 
-    // Reserve N lunches for a dal/legume main, spread across the week, so the user
-    // gets dal at lunch a predictable number of times. The other lunches keep dal
-    // off, so the total stays at the chosen target.
+    // Reserve N lunches (brunches when lunch is off) for a dal/legume main, spread
+    // across the week, so the user gets dal a predictable number of times. The other
+    // days keep dal off that slot, so the total stays at the chosen target.
     $dalPerWeek = max(0, min(7, (int)($prefs['dal_per_week'] ?? 3)));
     $dalDays = [];
     for ($i = 0; $i < $dalPerWeek; $i++) {
@@ -354,17 +517,18 @@ class PlanEngine
 
     for ($dow = 0; $dow < 7; $dow++) {
       $rules = $dayRules[weekdayKey($dow)];
-      $carbRemaining = $carbCeiling;
+      $left = self::dayTargets($prefs); // [carbs g, kcal] the day's meals have left
       $plan[$dow] = ['meals' => [], 'sides' => [], 'kid' => null];
 
-      foreach ($slots as $slot) {
-        $pool = $this->filterByRules($this->byMealType[$slot], $rules);
+      foreach ($slots as $i => $slot) {
+        $budget = $this->mealBudget($slot, array_slice($slots, $i), $left, $prefs);
+        $pool = $this->slotPool($slot, $rules, $prefs);
         if (empty($pool)) {
           continue; // no eligible recipe for this slot/day
         }
 
-        // Steer lunch toward / away from dal to honour the weekly dal target.
-        if ($slot === 'lunch' && $dalPerWeek > 0) {
+        // Steer the midday meal toward / away from dal to honour the weekly dal target.
+        if ($slot === $dalSlot && $dalPerWeek > 0) {
           $wantDal = isset($dalDays[$dow]);
           $steered = array_values(array_filter(
             $pool,
@@ -375,18 +539,18 @@ class PlanEngine
           }
         }
 
-        $pick = $this->selectBest($pool, $usedIds, $carbRemaining);
+        $pick = $this->selectBest($pool, $usedIds, $budget);
         if ($pick) {
           $plan[$dow]['meals'][$slot] = $pick;
           $usedIds[] = $pick['id'];
-          $carbRemaining -= $pick['carbs_g'];
+          $left = self::spend($left, $pick);
 
           // Indian lunch/dinner: pair the main with a roti/rice side.
-          if ($withSides && in_array($slot, self::ACCOMPANIED_SLOTS, true)) {
-            $side = $this->selectAccompaniment($rules, $usedSideIds, $carbRemaining);
+          if (in_array($slot, $sideSlots, true)) {
+            $side = $this->selectAccompaniment($rules, $usedSideIds, self::spend($budget, $pick));
             if ($side) {
               $plan[$dow]['sides'][$slot] = $side;
-              $carbRemaining -= $side['carbs_g'];
+              $left = self::spend($left, $side);
             }
           }
         }
@@ -396,7 +560,7 @@ class PlanEngine
         $kidPool = $this->filterByRules($this->kidPool, $rules);
         if (!empty($kidPool)) {
           // Kid add-ons may repeat across the week but prefer variety.
-          $kid = $this->selectBest($kidPool, $usedKidIds, -1);
+          $kid = $this->selectBest($kidPool, $usedKidIds, self::NO_BUDGET);
           if ($kid) {
             $plan[$dow]['kid'] = $kid;
             $usedKidIds[] = $kid['id'];
@@ -500,7 +664,8 @@ class PlanEngine
   /**
    * A recipe to put in place of a plan item that satisfies its day's current rules,
    * or null if none does. The pool is kid-friendly dishes of any meal type for a kid
-   * add-on, bread/rice for a side, else mains of the item's meal type.
+   * add-on, bread/rice for a side, else the slot's mains (slotPool: low-carb if the
+   * user made that meal low-carb).
    * $planRecipeIds (every recipe in the plan) are excluded so the pick is genuinely
    * new, and so is the slot's own shuffle_history (the last SHUFFLE_HISTORY dishes it
    * showed): without it, a recipe shuffled away is eligible again on the very next
@@ -513,23 +678,25 @@ class PlanEngine
     $rules = $prefs['day_rules'][weekdayKey((int)$item['day_of_week'])];
     $isSide = ($item['slot_role'] ?? 'main') === 'side';
     if ((int)$item['is_kid_addon'] === 1) {
-      $basePool = $this->kidPool;
+      $pool = $this->filterByRules($this->kidPool, $rules);
     } elseif ($isSide) {
-      $basePool = $this->accompanimentPool;
+      $pool = $this->filterByRules($this->accompanimentPool, $rules);
     } else {
-      $basePool = $this->byMealType[$item['meal_type']] ?? [];
+      $pool = $this->slotPool($item['meal_type'], $rules, $prefs);
     }
-    $pool = $this->filterByRules($basePool, $rules);
-    $carb = (int)$prefs['carb_ceiling_g'];
+    // The slot's share of the whole day (a kid add-on has none): other meals are as planned.
+    $budget = (int)$item['is_kid_addon'] === 1
+      ? self::NO_BUDGET
+      : $this->mealBudget($item['meal_type'], $this->enabledSlots($prefs), self::dayTargets($prefs), $prefs);
     $history = self::shuffleHistory($item);
     $k = self::SHUFFLE_TOP_K;
 
     $excludeWithHistory = array_values(array_unique(array_merge($planRecipeIds, $history)));
     $recent = array_merge([(int)$item['recipe_id']], array_slice($history, 0, self::SIMILAR_WINDOW - 1));
-    return $this->selectRandomTop($this->freshDishes($pool, $recent, $isSide), [], $carb, $excludeWithHistory, $k)
-      ?? $this->selectRandomTop($pool, [], $carb, $excludeWithHistory, $k)
-      ?? $this->selectRandomTop($pool, [], $carb, $planRecipeIds, $k)
-      ?? $this->selectRandomTop($pool, [], $carb, [(int)$item['recipe_id']], $k);
+    return $this->selectRandomTop($this->freshDishes($pool, $recent, $isSide), [], $budget, $excludeWithHistory, $k)
+      ?? $this->selectRandomTop($pool, [], $budget, $excludeWithHistory, $k)
+      ?? $this->selectRandomTop($pool, [], $budget, $planRecipeIds, $k)
+      ?? $this->selectRandomTop($pool, [], $budget, [(int)$item['recipe_id']], $k);
   }
 
   /**
@@ -622,29 +789,47 @@ class PlanEngine
   }
 
   /**
-   * Bring a stored plan in line with the day rules as they are now. Dishes are
-   * checked against the rules when they're picked, but the plan outlives that: the
-   * user can change a day's rules in Settings later, and a catalogue fix can
-   * reclassify a recipe (a "veg" dish found to contain chicken). Every dish that
-   * breaks its day's current rules is swapped for one that fits — picked the way a
-   * shuffle picks — or dropped if nothing fits. Returns the number of items changed.
+   * Bring a stored plan in line with the user's settings as they are now. Dishes are
+   * checked when they're picked, but the plan outlives that: the user can change a
+   * day's rules or their meals in Settings later, and a catalogue fix can reclassify a
+   * recipe (a "veg" dish found to contain chicken). So, in order:
+   *  - meals the user switched off go, and so do sides on a slot that no longer takes
+   *    one (roti/rice switched off, or the meal made low-carb);
+   *  - every dish that breaks its day's rules, or a low-carb meal's (slotAccepts), is
+   *    swapped for one that fits, picked the way a shuffle picks, or dropped if none does;
+   *  - every meal switched on gets a main where it has none, and a side where it takes one.
+   * Returns the number of items changed.
    */
-  public function enforceDayRules(int $userId, int $planId, array $prefs): int
+  public function enforcePlan(int $userId, int $planId, array $prefs): int
   {
     $items = $this->db->fetchAll("SELECT * FROM meal_plan_items WHERE meal_plan_id = ? ORDER BY id", [$planId]);
-    $broken = array_values(array_filter($items, function ($it) use ($prefs) {
-      $rules = $prefs['day_rules'][weekdayKey((int)$it['day_of_week'])];
-      // A recipe gone from the catalogue isn't shown at all, so it can't break a rule.
-      return isset($this->recipeById[(int)$it['recipe_id']])
-        && !$this->recipeSatisfiesRules((int)$it['recipe_id'], $rules);
-    }));
-    if (empty($broken)) {
-      return 0;
+    $slots = $this->enabledSlots($prefs);
+    $sideSlots = $this->accompaniedSlots($prefs);
+    $changed = 0;
+
+    $kept = [];
+    foreach ($items as $it) {
+      $isSide = ($it['slot_role'] ?? 'main') === 'side';
+      $unwanted = (int)$it['is_kid_addon'] !== 1
+        && (!in_array($it['meal_type'], $slots, true) || ($isSide && !in_array($it['meal_type'], $sideSlots, true)));
+      if ($unwanted) {
+        $this->db->execute("DELETE FROM meal_plan_items WHERE id = ?", [(int)$it['id']]);
+        $changed++;
+      } else {
+        $kept[] = $it;
+      }
+    }
+
+    $broken = array_values(array_filter($kept, fn($it) => $this->breaksSettings($it, $prefs)));
+    $missing = $this->missingItems($kept, $slots, $sideSlots);
+    if (empty($broken) && empty($missing)) {
+      return $changed;
     }
 
     $this->loadRecentUsage($userId);
     $this->nutritionGateEnabled = (int)($prefs['nutrition_gate_enabled'] ?? 1) === 1;
-    $planRecipeIds = array_map(fn($x) => (int)$x['recipe_id'], $items);
+    $planRecipeIds = array_map(fn($x) => (int)$x['recipe_id'], $kept);
+    $dropped = [];
     foreach ($broken as $item) {
       $pick = $this->pickReplacement($item, $prefs, $planRecipeIds);
       if ($pick) {
@@ -652,15 +837,90 @@ class PlanEngine
         $planRecipeIds[] = (int)$pick['id'];
       } else {
         $this->db->execute("DELETE FROM meal_plan_items WHERE id = ?", [(int)$item['id']]);
+        $dropped[(int)$item['id']] = true;
+      }
+      $changed++;
+    }
+    if ($dropped) {
+      $kept = array_values(array_filter($kept, fn($it) => !isset($dropped[(int)$it['id']])));
+      $missing = $this->missingItems($kept, $slots, $sideSlots);
+    }
+
+    $sql = "INSERT INTO meal_plan_items (meal_plan_id, day_of_week, meal_type, recipe_id, is_kid_addon, slot_role, servings)
+            VALUES (?, ?, ?, ?, 0, ?, 1)";
+    $filledMain = [];
+    foreach ($missing as $slotItem) {
+      $key = $slotItem['day_of_week'] . ':' . $slotItem['meal_type'];
+      // A side needs a main beside it: one kept, or one just filled.
+      if ($slotItem['slot_role'] === 'side' && !$slotItem['has_main'] && !isset($filledMain[$key])) {
+        continue;
+      }
+      $pick = $this->pickReplacement($slotItem, $prefs, $planRecipeIds);
+      if (!$pick) {
+        continue;
+      }
+      $this->db->insert($sql, [$planId, $slotItem['day_of_week'], $slotItem['meal_type'], $pick['id'], $slotItem['slot_role']]);
+      $planRecipeIds[] = (int)$pick['id'];
+      if ($slotItem['slot_role'] === 'main') {
+        $filledMain[$key] = true;
+      }
+      $changed++;
+    }
+    return $changed;
+  }
+
+  /** Does a kept plan item break the day's rules, or (a main) its slot's low-carb choice? */
+  private function breaksSettings(array $it, array $prefs): bool
+  {
+    $recipeId = (int)$it['recipe_id'];
+    // A recipe gone from the catalogue isn't shown at all, so it can't break a rule.
+    if (!isset($this->recipeById[$recipeId])) {
+      return false;
+    }
+    $dow = (int)$it['day_of_week'];
+    if (!$this->recipeSatisfiesRules($recipeId, $prefs['day_rules'][weekdayKey($dow)])) {
+      return true;
+    }
+    $isMain = (int)$it['is_kid_addon'] !== 1 && ($it['slot_role'] ?? 'main') === 'main';
+    return $isMain && $this->isLowCarbSlot($it['meal_type'], $prefs)
+      && !$this->meetsLowCarbTier($this->recipeById[$recipeId], $it['meal_type'], $dow, $prefs);
+  }
+
+  /**
+   * Slot items an enabled meal lacks, in day then slot order (main before side), shaped
+   * like plan items for pickReplacement: recipe_id 0 and no shuffle history. A broken
+   * item still counts as present (it is about to be swapped, not removed).
+   */
+  private function missingItems(array $kept, array $slots, array $sideSlots): array
+  {
+    $has = [];
+    foreach ($kept as $it) {
+      if ((int)$it['is_kid_addon'] !== 1) {
+        $has[(int)$it['day_of_week']][$it['meal_type']][$it['slot_role'] ?? 'main'] = true;
       }
     }
-    return count($broken);
+    $missing = [];
+    for ($dow = 0; $dow < 7; $dow++) {
+      foreach ($slots as $slot) {
+        $hasMain = !empty($has[$dow][$slot]['main']);
+        $roles = $hasMain ? [] : ['main'];
+        if (in_array($slot, $sideSlots, true) && empty($has[$dow][$slot]['side'])) {
+          $roles[] = 'side';
+        }
+        foreach ($roles as $role) {
+          $missing[] = ['id' => 0, 'day_of_week' => $dow, 'meal_type' => $slot, 'recipe_id' => 0,
+            'is_kid_addon' => 0, 'slot_role' => $role, 'shuffle_history' => null, 'has_main' => $hasMain];
+        }
+      }
+    }
+    return $missing;
   }
 
   /**
    * Build the full assembled plan response (days, meals, kid add-ons, totals). Each
    * day is labelled with its current rules, so the plan is first made to follow them
-   * (enforceDayRules) — otherwise a day marked veg could still list an egg dish.
+   * and the user's meal choices (enforcePlan) — otherwise a day marked veg could still
+   * list an egg dish, or a meal switched off could still show.
    */
   public function getAssembledPlan(int $userId, int $planId): array
   {
@@ -673,7 +933,7 @@ class PlanEngine
     }
 
     $prefs = loadOrCreatePreferences($this->db, $userId);
-    $this->enforceDayRules($userId, $planId, $prefs);
+    $this->enforcePlan($userId, $planId, $prefs);
     $items = $this->db->fetchAll(
       "SELECT * FROM meal_plan_items WHERE meal_plan_id = ?
         ORDER BY day_of_week, is_kid_addon,
@@ -798,30 +1058,32 @@ class PlanEngine
   {
     $this->loadRecentUsage($userId);
     $prefs = loadOrCreatePreferences($this->db, $userId);
-    $carbCeiling = (int)$prefs['carb_ceiling_g'];
-    $withSides = (int)($prefs['include_accompaniment'] ?? 1) === 1;
+    $sideSlots = $this->accompaniedSlots($prefs);
+    $this->nutritionGateEnabled = (int)($prefs['nutrition_gate_enabled'] ?? 1) === 1;
 
     $usedSideIds = [];
     $plan = [];
     for ($dow = 0; $dow < 7; $dow++) {
       $rules = $prefs['day_rules'][weekdayKey($dow)];
       $plan[$dow] = ['meals' => [], 'sides' => [], 'kid' => null];
-      $carbRemaining = $carbCeiling;
+      $left = self::dayTargets($prefs);
+      $slots = array_keys($resolved[$dow]['meals'] ?? []);
 
-      foreach (($resolved[$dow]['meals'] ?? []) as $slot => $recipeId) {
-        $row = $this->recipeById[(int)$recipeId] ?? null;
+      foreach ($slots as $i => $slot) {
+        $row = $this->recipeById[(int)$resolved[$dow]['meals'][$slot]] ?? null;
         if (!$row) {
           continue;
         }
+        $budget = $this->mealBudget($slot, array_slice($slots, $i), $left, $prefs);
         $plan[$dow]['meals'][$slot] = $row;
-        $carbRemaining -= (int)$row['carbs_g'];
+        $left = self::spend($left, $row);
 
         // Pair lunch/dinner mains with a roti/rice side, just like the rule path.
-        if ($withSides && in_array($slot, self::ACCOMPANIED_SLOTS, true)) {
-          $side = $this->selectAccompaniment($rules, $usedSideIds, $carbRemaining);
+        if (in_array($slot, $sideSlots, true)) {
+          $side = $this->selectAccompaniment($rules, $usedSideIds, self::spend($budget, $row));
           if ($side) {
             $plan[$dow]['sides'][$slot] = $side;
-            $carbRemaining -= (int)$side['carbs_g'];
+            $left = self::spend($left, $side);
           }
         }
       }
